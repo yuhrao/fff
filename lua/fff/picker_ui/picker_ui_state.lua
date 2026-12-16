@@ -14,6 +14,7 @@ M.state = {
   list_win = nil,
   list_buf = nil,
   file_info_win = nil,
+  opener_win = nil,
   file_info_buf = nil,
   preview_win = nil,
   preview_buf = nil,
@@ -108,6 +109,7 @@ function M.reset_state()
   M.state.list_win = nil
   M.state.list_buf = nil
   M.state.file_info_win = nil
+  M.state.opener_win = nil
   M.state.file_info_buf = nil
   M.state.preview_win = nil
   M.state.preview_buf = nil

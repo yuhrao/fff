@@ -185,6 +185,7 @@ function M.create_ui(query)
     S.file_info_buf = nil
   end
 
+  S.opener_win = vim.api.nvim_get_current_win()
   S.list_win = vim.api.nvim_open_win(S.list_buf, false, win_configs.list)
   if debug_enabled_in_preview and win_configs.file_info then
     S.file_info_win = vim.api.nvim_open_win(S.file_info_buf, false, win_configs.file_info)
@@ -294,6 +295,9 @@ function M.setup_windows()
         if not P.state.active then return end
 
         local new_win = vim.api.nvim_get_current_win()
+
+        -- neorex moves the current window to the one under the picker when its floating panes churn
+        if vim.g.neorex and new_win == S.opener_win then return P.focus_input_win() end
 
         if not is_picker_window(new_win) then P.close() end
       end)
