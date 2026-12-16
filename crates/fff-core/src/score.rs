@@ -1,6 +1,7 @@
 use crate::{
     git::is_modified_status,
     index::constraints::apply_constraints,
+    index::layers::{LayerArenas, LayerId},
     match_offsets::char_indices_to_byte_offsets,
     parallelism::SEARCH_THREAD_POOL,
     path_utils::DirectoryDistance,
@@ -159,36 +160,32 @@ pub(crate) fn fuzzy_match_and_score_files<'a>(
     files: &'a [FileItem],
     context: &ScoringContext,
     base_count: usize,
-    base_arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
+    overlay_ranges: &[(usize, usize, LayerId, ArenaPtr)],
     ordered_fuzzy_parts: bool,
 ) -> (Vec<&'a FileItem>, Vec<Score>, usize) {
+    let base_end = base_count.min(files.len());
+    let slices = overlay_ranges
+        .iter()
+        .rev()
+        .map(|&(start, end, _, arena)| (&files[start..end], arena))
+        .chain(std::iter::once((&files[..base_end], arenas.base())));
+
     if fuzzy_parts(context.query).is_none() {
-        return rank_by_frecency(files, context, base_count, base_arena, overflow_arena);
+        return rank_by_frecency(slices, context, arenas);
     }
 
-    // Process overflow files first: newly added files (created after the
-    // initial scan) live in the overflow arena and are more likely to be
-    // relevant to the current search. Exact ties are broken by index order.
-    let (results, total_matched) = if files.len() > base_count {
-        let (mut results, overflow_matched) = match_and_score_in_arena(
-            &files[base_count..],
-            context,
-            overflow_arena,
-            ordered_fuzzy_parts,
-        );
-        let (base_results, base_matched) = match_and_score_in_arena(
-            &files[..base_count],
-            context,
-            base_arena,
-            ordered_fuzzy_parts,
-        );
-        results.extend(base_results);
-
-        (results, overflow_matched + base_matched)
-    } else {
-        match_and_score_in_arena(files, context, base_arena, ordered_fuzzy_parts)
-    };
+    let mut results = Vec::new();
+    let mut total_matched = 0;
+    for (slice, arena) in slices {
+        let (matches, count) = match_and_score_in_arena(slice, context, arena, ordered_fuzzy_parts);
+        if results.is_empty() {
+            results = matches;
+        } else {
+            results.extend(matches);
+        }
+        total_matched += count;
+    }
 
     let (items, scores, _) = sort_and_paginate(results, context, |score| score.total);
     (items, scores, total_matched)
@@ -196,23 +193,17 @@ pub(crate) fn fuzzy_match_and_score_files<'a>(
 
 // Ranks on a 16-byte (file, total) pair and builds the full Score only for the page.
 fn rank_by_frecency<'a>(
-    files: &'a [FileItem],
+    slices: impl Iterator<Item = (&'a [FileItem], ArenaPtr)>,
     context: &ScoringContext,
-    base_count: usize,
-    base_arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
 ) -> (Vec<&'a FileItem>, Vec<Score>, usize) {
-    let base_count = base_count.min(files.len());
     let keep = context
         .pagination
         .offset
         .saturating_add(context.pagination.limit);
     let mut total_matched = 0;
     let mut totals: Vec<(&FileItem, i32)> = Vec::new();
-    for (slice, arena) in [
-        (&files[base_count..], overflow_arena),
-        (&files[..base_count], base_arena),
-    ] {
+    for (slice, arena) in slices {
         if slice.is_empty() {
             continue;
         }
@@ -274,11 +265,7 @@ fn rank_by_frecency<'a>(
     let scores = items
         .iter()
         .map(|file| {
-            let arena = if file.is_overflow() {
-                overflow_arena
-            } else {
-                base_arena
-            };
+            let arena = arenas.get(file.layer_id());
             frecency_score(file, context, arena)
         })
         .collect();
@@ -303,7 +290,7 @@ fn filter_by_constraints<'a>(
     if constraints.is_empty() {
         return Some(FileItems::All(files));
     }
-    match apply_constraints(files, constraints, arena, arena) {
+    match apply_constraints(files, constraints, LayerArenas::uniform(arena)) {
         Some(filtered) if !filtered.is_empty() => Some(FileItems::Filtered(filtered)),
         Some(_) => None,
         None => Some(FileItems::All(files)),
@@ -314,8 +301,7 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
     query: &'q FFFQuery<'q>,
     items: &[&FileItem],
     max_typos: u16,
-    base_arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
     ordered: bool,
 ) -> Vec<SmallVec<[(u32, u32); 4]>> {
     let parts: SmallVec<[&str; 4]> = match &query.fuzzy_query {
@@ -331,11 +317,7 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
 
     let mut paths = String::with_capacity(items.iter().map(|item| item.relative_path_len()).sum());
     for item in items {
-        let arena = if item.is_overflow() {
-            overflow_arena
-        } else {
-            base_arena
-        };
+        let arena = arenas.get(item.layer_id());
         item.path.append_to_string(arena, &mut paths);
     }
 
@@ -423,16 +405,10 @@ fn merge_byte_offsets(mut ranges: SmallVec<[(u32, u32); 4]>) -> SmallVec<[(u32, 
 #[inline]
 fn resolve_dir_chunks(
     dir: &DirItem,
-    arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
     buf: &mut [*const u8; MAX_PATH_CHUNKS],
 ) -> Option<(usize, u16)> {
-    let arena = if dir.is_overflow() {
-        overflow_arena
-    } else {
-        arena
-    };
-    let ptrs = dir.path.resolve_ptrs(arena, buf);
+    let ptrs = dir.path.resolve_ptrs(arenas.get(dir.layer_id()), buf);
     Some((ptrs.len(), dir.path.byte_len))
 }
 
@@ -443,8 +419,7 @@ fn match_fuzzy_parts_dirs(
     working_dirs: &[&DirItem],
     options: &neo_frizbee::Config,
     max_threads: usize,
-    arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
 ) -> Vec<neo_frizbee::Match> {
     let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
         .iter()
@@ -460,7 +435,7 @@ fn match_fuzzy_parts_dirs(
         valid_parts[0],
         working_dirs.len(),
         &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
-            resolve_dir_chunks(working_dirs[index as usize], arena, overflow_arena, buf)
+            resolve_dir_chunks(working_dirs[index as usize], arenas, buf)
         },
         options,
         max_threads,
@@ -484,7 +459,7 @@ fn match_fuzzy_parts_dirs(
             survivors.len(),
             &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
                 let dir = working_dirs[survivors[index as usize].index as usize];
-                resolve_dir_chunks(dir, arena, overflow_arena, buf)
+                resolve_dir_chunks(dir, arenas, buf)
             },
             &part_options,
             max_threads,
@@ -521,8 +496,7 @@ fn match_fuzzy_parts_dirs(
 pub(crate) fn fuzzy_match_and_score_dirs<'a>(
     dirs: &'a [DirItem],
     context: &ScoringContext,
-    arena: ArenaPtr,
-    overflow_arena: ArenaPtr,
+    arenas: LayerArenas,
     ordered_fuzzy_parts: bool,
 ) -> (Vec<&'a DirItem>, Vec<Score>, usize) {
     if dirs.is_empty() {
@@ -534,7 +508,7 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
     let working_dirs: Vec<&DirItem> = if parsed_query.constraints.is_empty() {
         dirs.iter().filter(|d| !d.is_deleted()).collect()
     } else {
-        match apply_constraints(dirs, &parsed_query.constraints, arena, overflow_arena) {
+        match apply_constraints(dirs, &parsed_query.constraints, arenas) {
             Some(filtered) if !filtered.is_empty() => {
                 filtered.into_iter().filter(|d| !d.is_deleted()).collect()
             }
@@ -581,18 +555,13 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
         &working_dirs,
         &options,
         context.max_threads,
-        arena,
-        overflow_arena,
+        arenas,
     );
     if ordered_fuzzy_parts {
         let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
         path_matches.retain(|path_match| {
             let dir = working_dirs[path_match.index as usize];
-            let dir_arena = if dir.is_overflow() {
-                overflow_arena
-            } else {
-                arena
-            };
+            let dir_arena = arenas.get(dir.layer_id());
             matches_ordered_fuzzy_parts(
                 fuzzy_parts,
                 dir.read_relative_path(dir_arena, &mut path_buf),
@@ -611,11 +580,7 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
         .into_iter()
         .map(|path_match| {
             let dir = working_dirs[path_match.index as usize];
-            let dir_arena = if dir.is_overflow() {
-                overflow_arena
-            } else {
-                arena
-            };
+            let dir_arena = arenas.get(dir.layer_id());
             let base_score = path_match.score as i32;
             let frecency_boost = base_score.saturating_mul(dir.max_access_frecency()) / 100;
 
@@ -1538,8 +1503,8 @@ mod tests {
                     &files,
                     &context,
                     files.len() / 2,
-                    arena,
-                    arena,
+                    LayerArenas::uniform(arena),
+                    &[(files.len() / 2, files.len(), 1, arena)],
                     ordered_fuzzy_parts,
                 );
                 assert_eq!(count, expected_count);
@@ -1586,9 +1551,9 @@ mod tests {
                         &files,
                         &context,
                         files.len() / 3,
-                        arena,
-                        arena,
-                        ordered_fuzzy_parts,
+                        LayerArenas::uniform(arena),
+                        &[(files.len() / 3, files.len(), 1, arena)],
+                            ordered_fuzzy_parts,
                     );
                     assert_eq!(
                         total, parallel_total,
@@ -1658,11 +1623,13 @@ mod tests {
             let (expected_items, expected_scores, expected_total) =
                 sort_and_paginate(parallel, &context, |score| score.total);
             let (items, scores, total) = rank_by_frecency(
-                &files[..count],
+                [
+                    (&files[count / 2..count], ArenaPtr::null()),
+                    (&files[..count / 2], ArenaPtr::null()),
+                ]
+                .into_iter(),
                 &context,
-                count / 2,
-                ArenaPtr::null(),
-                ArenaPtr::null(),
+                LayerArenas::uniform(ArenaPtr::null()),
             );
             assert_eq!(total, expected_total);
             assert_eq!(items.len(), expected_items.len());
@@ -1740,8 +1707,11 @@ mod tests {
                     }
                     let (expected_items, expected_scores, expected_total) =
                         sort_and_paginate(full, &context, |score| score.total);
-                    let (items, scores, total) =
-                        rank_by_frecency(&files, &context, base_count, arena, arena);
+                    let (items, scores, total) = rank_by_frecency(
+                        [(&files[base_count..], arena), (&files[..base_count], arena)].into_iter(),
+                        &context,
+                        LayerArenas::uniform(arena),
+                    );
                     let case = format!("{current_file:?}, {offset}+{limit}, threads={max_threads}");
                     assert_eq!(total, expected_total, "{case}");
                     assert_eq!(items.len(), expected_items.len(), "{case}");
@@ -1922,8 +1892,14 @@ mod tests {
             (matched.end_col as usize)
                 < files[matched.index as usize].filename_offset_in_relative_path()
         }));
-        let (expected, expected_scores, total) =
-            fuzzy_match_and_score_files(&files, &context, files.len() / 2, arena, arena, false);
+        let (expected, expected_scores, total) = fuzzy_match_and_score_files(
+            &files,
+            &context,
+            files.len() / 2,
+            LayerArenas::uniform(arena),
+            &[(files.len() / 2, files.len(), 1, arena)],
+            false,
+        );
         assert_eq!(total, files.len());
         assert!(
             expected_scores.iter().all(|score| {
@@ -1943,8 +1919,8 @@ mod tests {
                     &files,
                     &context,
                     files.len() / 2,
-                    arena,
-                    arena,
+                    LayerArenas::uniform(arena),
+                    &[(files.len() / 2, files.len(), 1, arena)],
                     false,
                 );
                 assert_eq!(matched, total);
@@ -2189,17 +2165,17 @@ mod filename_bonus_tests {
         let base_path = "src/ui_controller.rs";
         let overflow_path = "other/test_controller.rs";
         let (base, base_arena) = make_files(&[base_path]);
-        let (overflow, overflow_arena) = make_files(&[overflow_path]);
-        overflow[0].set_overflow(true);
+        let (mut overflow, _) = make_files(&[overflow_path]);
+        let mut layers = crate::index::layers::LayerStack::new(1, 0);
+        overflow[0].set_path(layers.session_mut().add_file_immediate(overflow_path, 6));
+        overflow[0].set_layer(crate::SESSION_LAYER);
         let parser = QueryParser::default();
         let query = parser.parse("controller");
         let ranges = fuzzy_match_byte_offsets_for_page(
             &query,
             &[&base[0], &overflow[0]],
             0,
-            base_arena,
-            overflow_arena,
-            false,
+            layers.arenas(base_arena), false,
         );
         for (path, ranges) in [base_path, overflow_path].into_iter().zip(ranges) {
             let start = path.find("controller").unwrap() as u32;
@@ -2333,7 +2309,7 @@ mod filename_bonus_tests {
             },
         };
         let (items, scores, _) =
-            fuzzy_match_and_score_files(files, &ctx, files.len(), arena, arena, false);
+            fuzzy_match_and_score_files(files, &ctx, files.len(), LayerArenas::uniform(arena), &[], false);
         items
             .iter()
             .zip(scores.iter())
@@ -2369,7 +2345,7 @@ mod filename_bonus_tests {
             },
         };
         let (items, scores, _) =
-            fuzzy_match_and_score_files(files, &ctx, files.len(), arena, arena, true);
+            fuzzy_match_and_score_files(files, &ctx, files.len(), LayerArenas::uniform(arena), &[], true);
         items
             .iter()
             .zip(scores.iter())
@@ -2399,7 +2375,7 @@ mod filename_bonus_tests {
                 limit: 100,
             },
         };
-        let (items, scores, _) = fuzzy_match_and_score_dirs(dirs, &ctx, arena, arena, true);
+        let (items, scores, _) = fuzzy_match_and_score_dirs(dirs, &ctx, LayerArenas::uniform(arena), true);
         items
             .iter()
             .zip(scores.iter())
@@ -2557,7 +2533,7 @@ mod filename_bonus_tests {
         };
 
         let (items, _scores, total_matched) =
-            fuzzy_match_and_score_files(&files, &ctx, files.len(), arena, arena, true);
+            fuzzy_match_and_score_files(&files, &ctx, files.len(), LayerArenas::uniform(arena), &[], true);
 
         // Totals must agree with what's actually returned on the page (no
         // separate unordered "count" path to drift out of sync).
@@ -2566,7 +2542,7 @@ mod filename_bonus_tests {
         assert_eq!(items[0].relative_path(arena), "src/handler/auth.rs");
 
         let offsets =
-            fuzzy_match_byte_offsets_for_page(&parsed, &items, ctx.max_typos, arena, arena, true);
+            fuzzy_match_byte_offsets_for_page(&parsed, &items, ctx.max_typos, LayerArenas::uniform(arena), true);
         assert_eq!(offsets.len(), 1);
         assert_eq!(offsets[0].as_slice(), &[(4, 11), (12, 16)]);
     }
@@ -2890,7 +2866,7 @@ mod git_recency_scoring_tests {
             },
         };
         let (items, scores, _) =
-            fuzzy_match_and_score_files(files, &ctx, files.len(), arena, arena, false);
+            fuzzy_match_and_score_files(files, &ctx, files.len(), LayerArenas::uniform(arena), &[], false);
         items
             .iter()
             .zip(scores)
@@ -2979,7 +2955,7 @@ mod typo_resistance_tests {
             },
         };
         let (items, _, _) =
-            fuzzy_match_and_score_files(files, &ctx, files.len(), arena, arena, false);
+            fuzzy_match_and_score_files(files, &ctx, files.len(), LayerArenas::uniform(arena), &[], false);
         items.iter().map(|f| f.relative_path(arena)).collect()
     }
 
@@ -3088,8 +3064,14 @@ mod constraint_only_query_tests {
             },
         };
 
-        let (items, _scores, total_matched) =
-            fuzzy_match_and_score_files(&files, &ctx, files.len(), arena, arena, false);
+        let (items, _scores, total_matched) = fuzzy_match_and_score_files(
+            &files,
+            &ctx,
+            files.len(),
+            LayerArenas::uniform(arena),
+            &[],
+            false,
+        );
 
         assert_eq!(
             total_matched, 1,
@@ -3139,8 +3121,14 @@ mod constraint_only_query_tests {
             },
         };
 
-        let (items, _scores, total_matched) =
-            fuzzy_match_and_score_files(&files, &ctx, files.len(), arena, arena, false);
+        let (items, _scores, total_matched) = fuzzy_match_and_score_files(
+            &files,
+            &ctx,
+            files.len(),
+            LayerArenas::uniform(arena),
+            &[],
+            false,
+        );
 
         assert_eq!(total_matched, 1);
         assert_eq!(items[0].relative_path(arena), "a.rs");

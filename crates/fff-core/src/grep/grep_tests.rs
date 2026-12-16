@@ -114,6 +114,8 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("docs.txt"), "Needle\n").unwrap();
     std::fs::write(dir.path().join("definition.rs"), "fn Needle() {}\n").unwrap();
+    std::fs::write(dir.path().join("example.rb"), "class Needle\n").unwrap();
+    std::fs::write(dir.path().join("example.hs"), "Needle :: Int\n").unwrap();
     let mut picker = FilePicker::new(FilePickerOptions {
         base_path: dir.path().to_string_lossy().into_owned(),
         enable_content_indexing: false,
@@ -124,6 +126,14 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
     .unwrap();
     picker.collect_files().unwrap();
     let parser = fff_query_parser::QueryParser::new(fff_query_parser::AiGrepConfig);
+    let regular = picker.grep(
+        &parser.parse("Needle"),
+        &GrepSearchOptions {
+            mode: GrepMode::PlainText,
+            ..Default::default()
+        },
+    );
+    assert_eq!(regular.matches.len(), 4);
     for mode in [GrepMode::PlainText, GrepMode::Regex, GrepMode::Fuzzy] {
         let options = GrepSearchOptions {
             mode,
@@ -131,7 +141,13 @@ fn definition_only_keeps_unknown_language_files_out_of_fallbacks() {
             time_budget_ms: 0,
             ..Default::default()
         };
-        for raw in ["docs.txt Needle", "missing.rs Needle", "*.txt Needle"] {
+        for raw in [
+            "docs.txt Needle",
+            "missing.rs Needle",
+            "*.txt Needle",
+            "*.hs Needle",
+            "*.rb Needle",
+        ] {
             let parsed = parser.parse(raw);
             let result = picker.grep(&parsed, &options);
             assert!(result.matches.is_empty(), "{raw}");
@@ -626,8 +642,8 @@ fn test_multi_grep_search() {
         None,
         &no_cancel,
         dir.path(),
-        arena,
-        arena,
+        false,
+        crate::index::layers::LayerArenas::uniform(arena),
     );
 
     assert!(
@@ -666,8 +682,8 @@ fn test_multi_grep_search() {
         None,
         &no_cancel,
         dir.path(),
-        arena,
-        arena,
+        false,
+        crate::index::layers::LayerArenas::uniform(arena),
     );
     assert_eq!(
         result2.matches.len(),
@@ -686,8 +702,8 @@ fn test_multi_grep_search() {
         None,
         &no_cancel,
         dir.path(),
-        arena,
-        arena,
+        false,
+        crate::index::layers::LayerArenas::uniform(arena),
     );
     assert_eq!(
         result3.matches.len(),
@@ -1050,4 +1066,35 @@ fn multi_grep_keeps_files_for_a_pattern_without_bigrams() {
     let (paths, searched) = grep(&["unicorn"]);
     assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt"]);
     assert_eq!(searched, 3);
+}
+
+#[test]
+fn metadata_only_revival_keeps_a_base_file_searchable() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("changed.txt");
+    std::fs::write(&path, "old contents").unwrap();
+    std::fs::write(temp.path().join("other.txt"), "diluted").unwrap();
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: temp.path().to_str().unwrap().into(),
+        watch: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let base = BigramIndexBuilder::new(2);
+    let skip = BigramIndexBuilder::new(2);
+    base.add_file_content(&skip, 0, b"old contents");
+    base.add_file_content(&skip, 1, b"diluted");
+    let index = base.compress(Some(0));
+    assert_eq!(index.query(b"different"), Some(vec![0]));
+    picker.set_bigram_index(index);
+    assert!(picker.remove_file_by_path(&path));
+    std::fs::write(&path, "different text").unwrap();
+    picker.handle_create_or_modify(&path).unwrap();
+    let result = picker.grep(
+        &super::parse_grep_query("different"),
+        &GrepSearchOptions::default(),
+    );
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.files[0].relative_path(&picker), "changed.txt");
 }

@@ -38,9 +38,7 @@ end
 
 local function find_result_by_relative_path(items, relative_path)
   for _, item in ipairs(items) do
-    if item.relative_path == relative_path or item.relative_path:gsub('\\', '/') == relative_path then
-      return item
-    end
+    if item.relative_path == relative_path or item.relative_path:gsub('\\', '/') == relative_path then return item end
   end
   return nil
 end
